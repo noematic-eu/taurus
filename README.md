@@ -45,6 +45,8 @@ A pack is a folder of a static website, a zip of that website, a [WACZ](https://
 
 The home window can also check a zip, a WACZ, or a WARC for broken links. Taurus walks the pages the reader would serve and reports a missing file, a path that leaves the archive, or a missing anchor. External addresses are counted and not opened. An address that appears only in a script is not a link. A Markdown zip is refused, because it is a notebook rather than an HTML site. Only the HTML and CSS that the walk reaches are read; the rest of a zip stays packed.
 
+A `.sqlite` file of this French-law corpus opens as a reader. The pages come from the database. Taurus does not decompress the file, does not export it, and does not open the raw `.tar.gz` archives. Full-text search ignores accents. Interroger cites the article, for example « Code civil, art. 1240, en vigueur depuis le 2016-10-01 ». Open the `.sqlite` file itself: a folder that only contains it is not this pack.
+
 ```text
 course.zip
 ├── OUVRIR.html      # or index.html
@@ -167,6 +169,8 @@ Un dossier qui a déjà une page d’entrée est servi tel quel, même s’il co
 Un pack est un dossier de site statique, un zip de ce site, une archive [WACZ](https://specs.webrecorder.net/wacz/latest/) (WARC ISO dans un zip), ou un dossier de notes Markdown. Les URL CloudFront des figures Manning sont réécrits vers `figures/` pour la lecture hors-ligne. Un dossier Markdown (sans page d’entrée) s’ouvre comme un lecteur : recherche sur le nom du fichier, chaque note rendue en HTML. Les liens `/page/Slug` ouvrent le fichier local `Slug_grokipedia.md`, ou `Slug_wikipedia.md` s’il n’y a que celui-là. Les fichiers Markdown à l’intérieur d’un site HTML restent servis comme du texte.
 
 L’accueil peut aussi vérifier les liens d’un zip, d’un WACZ ou d’un WARC. Taurus parcourt les pages que le lecteur servirait et signale un fichier absent, un chemin qui sort de l’archive, ou une ancre absente. Les adresses externes sont comptées et ne sont pas ouvertes. Une adresse écrite seulement dans un script n’est pas un lien. Un zip de notes Markdown est refusé : ce n’est pas un site HTML. Seuls le HTML et le CSS atteints par le parcours sont lus ; le reste d’un zip n’est pas décompressé.
+
+Un fichier `.sqlite` de ce corpus de droit français s’ouvre comme un lecteur. Les pages viennent de la base. Taurus ne décompresse pas le fichier, ne l’exporte pas, et n’ouvre pas les archives `.tar.gz` brutes. La recherche plein texte ignore les accents. Interroger cite l’article, par exemple « Code civil, art. 1240, en vigueur depuis le 2016-10-01 ». Il faut ouvrir le fichier `.sqlite` lui-même : un dossier qui le contient seulement n’est pas ce pack.
 
 ```text
 cours.zip
