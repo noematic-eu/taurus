@@ -468,48 +468,78 @@ fn serve(
         };
         let _ = index.set(built);
     }
-    let md_index = index.get();
+    // Une réponse bloquée (le client lit un script avant la fin du HTML) ne doit
+    // pas empêcher les autres connexions : WKWebView laisserait la page blanche.
+    let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::SeqCst) {
         let req = match server.recv_timeout(Duration::from_millis(250)) {
             Ok(Some(r)) => r,
             Ok(None) | Err(_) => continue,
         };
-
-        if let Some(zip) = &zip {
-            if let Some(index) = &md_index {
-                match crate::md::dispatch_in(zip.as_ref(), index, req.url()) {
-                    crate::md::Reply::Html { status, body } => respond_html(req, status, body),
-                    crate::md::Reply::Zip(rel) => zip.respond_rel(req, &rel),
-                    crate::md::Reply::File(_) => respond_status(req, 404, "introuvable"),
-                }
-            } else {
-                zip.respond_url(req);
-            }
-            continue;
-        }
-
-        if let Some(index) = &md_index {
-            match crate::md::dispatch(&root, index, req.url()) {
-                crate::md::Reply::Html { status, body } => respond_html(req, status, body),
-                crate::md::Reply::File(path) => send_file(req, &root, &path),
-                crate::md::Reply::Zip(_) => respond_status(req, 404, "introuvable"),
-            }
-            continue;
-        }
-
-        let url_path = req.url().split('?').next().unwrap_or("/");
-        let rel = url_path.trim_start_matches('/');
-        let Some(joined) = resolve_served_path(&root, rel) else {
-            let _ =
-                req.respond(Response::from_string("introuvable").with_status_code(StatusCode(404)));
-            continue;
-        };
-        send_file(req, &root, &joined);
+        let root = root.clone();
+        let zip = zip.clone();
+        let index = index.clone();
+        let pending = pending.clone();
+        pending.fetch_add(1, Ordering::SeqCst);
+        thread::spawn(move || {
+            answer(req, &root, zip.as_deref(), &index);
+            pending.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+    while pending.load(Ordering::SeqCst) > 0 {
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
+fn answer(
+    req: tiny_http::Request,
+    root: &Path,
+    zip: Option<&ZipPack>,
+    index: &OnceLock<crate::md::MdIndex>,
+) {
+    if let Some(zip) = zip {
+        if let Some(md) = index.get() {
+            match crate::md::dispatch_in(zip, md, req.url()) {
+                crate::md::Reply::Html { status, body } => respond_html(req, status, body),
+                crate::md::Reply::Zip(rel) => zip.respond_rel(req, &rel),
+                crate::md::Reply::File(_) => respond_status(req, 404, "introuvable"),
+            }
+        } else {
+            zip.respond_url(req);
+        }
+        return;
+    }
+
+    if let Some(md) = index.get() {
+        match crate::md::dispatch(root, md, req.url()) {
+            crate::md::Reply::Html { status, body } => respond_html(req, status, body),
+            crate::md::Reply::File(path) => send_file(req, root, &path),
+            crate::md::Reply::Zip(_) => respond_status(req, 404, "introuvable"),
+        }
+        return;
+    }
+
+    let url_path = req.url().split('?').next().unwrap_or("/");
+    let rel = url_path.trim_start_matches('/');
+    let Some(joined) = resolve_served_path(root, rel) else {
+        let _ = req.respond(sized(
+            Response::from_string("introuvable").with_status_code(StatusCode(404)),
+        ));
+        return;
+    };
+    send_file(req, root, &joined);
+}
+
 fn respond_status(req: tiny_http::Request, status: u16, body: &str) {
-    let _ = req.respond(Response::from_string(body).with_status_code(StatusCode(status)));
+    let _ = req.respond(sized(
+        Response::from_string(body).with_status_code(StatusCode(status)),
+    ));
+}
+
+/// tiny_http passe en `Transfer-Encoding: chunked` à partir de 32 Kio.
+/// WKWebView ne termine pas ces réponses : la fenêtre reste blanche.
+pub(crate) fn sized<R: std::io::Read>(response: Response<R>) -> Response<R> {
+    response.with_chunked_threshold(usize::MAX)
 }
 
 fn respond_html(req: tiny_http::Request, status: u16, body: String) {
@@ -523,20 +553,26 @@ fn respond_html(req: tiny_http::Request, status: u16, body: String) {
     if let Ok(h) = Header::from_bytes(b"Cache-Control", b"no-store") {
         response = response.with_header(h);
     }
-    let _ = req.respond(response);
+    let _ = req.respond(sized(response));
 }
 
 fn send_file(req: tiny_http::Request, root: &Path, joined: &Path) {
     let Ok(canon) = joined.canonicalize() else {
-        let _ = req.respond(Response::from_string("introuvable").with_status_code(StatusCode(404)));
+        let _ = req.respond(sized(
+            Response::from_string("introuvable").with_status_code(StatusCode(404)),
+        ));
         return;
     };
     let Ok(root_c) = root.canonicalize() else {
-        let _ = req.respond(Response::from_string("erreur").with_status_code(StatusCode(500)));
+        let _ = req.respond(sized(
+            Response::from_string("erreur").with_status_code(StatusCode(500)),
+        ));
         return;
     };
     if !canon.starts_with(&root_c) || !canon.is_file() {
-        let _ = req.respond(Response::from_string("interdit").with_status_code(StatusCode(403)));
+        let _ = req.respond(sized(
+            Response::from_string("interdit").with_status_code(StatusCode(403)),
+        ));
         return;
     }
 
@@ -553,11 +589,12 @@ fn send_file(req: tiny_http::Request, root: &Path, joined: &Path) {
             if let Ok(h) = Header::from_bytes(b"Cache-Control", b"no-store") {
                 response = response.with_header(h);
             }
-            let _ = req.respond(response);
+            let _ = req.respond(sized(response));
         }
         Err(_) => {
-            let _ =
-                req.respond(Response::from_string("introuvable").with_status_code(StatusCode(404)));
+            let _ = req.respond(sized(
+                Response::from_string("introuvable").with_status_code(StatusCode(404)),
+            ));
         }
     }
 }
@@ -565,6 +602,55 @@ fn send_file(req: tiny_http::Request, root: &Path, joined: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_page_keeps_content_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = b"<html>".to_vec();
+        body.extend(std::iter::repeat(b'a').take(40_000));
+        body.extend_from_slice(b"</html>");
+        std::fs::write(dir.path().join("index.html"), &body).unwrap();
+        let server = PackServer::open(dir.path()).unwrap();
+        let (status, head, got) = http_get_11(server.port, "/index.html");
+        server.stop();
+        assert_eq!(status, 200, "{head}");
+        let low = head.to_ascii_lowercase();
+        assert!(low.contains("content-length:"), "{head}");
+        assert!(!low.contains("transfer-encoding:"), "{head}");
+        assert_eq!(got.len(), body.len());
+    }
+
+    fn http_get_11(port: u16, path: &str) -> (u16, String, Vec<u8>) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        let split = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(buf.len());
+        let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+        let body = if split + 4 <= buf.len() {
+            buf[split + 4..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        (status, head, body)
+    }
 
     #[test]
     fn serves_directory_index() {
