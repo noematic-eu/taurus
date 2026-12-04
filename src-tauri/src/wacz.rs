@@ -22,9 +22,13 @@ pub fn materialize(archive: &Path, dest: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(&site).map_err(|e| e.to_string())?;
 
     let mut origins = HashSet::new();
+    let mut pages = Vec::new();
     if name.ends_with(".wacz") {
         let unpacked = dest.join("wacz");
         super::pack::unzip(archive, &unpacked)?;
+        // pages/pages.jsonl décrit les pages seed : c’est le choix d’entrée
+        // quand le crawl n’a pas de index.html à la racine (URL en dossier).
+        pages = read_page_urls(&unpacked);
         let mut warcs = Vec::new();
         collect_warcs(&unpacked, &mut warcs)?;
         if warcs.is_empty() {
@@ -40,7 +44,7 @@ pub fn materialize(archive: &Path, dest: &Path) -> Result<PathBuf, String> {
     }
 
     rewrite_site(&site, &origins)?;
-    ensure_index(&site)?;
+    ensure_index_with(&site, &pages)?;
     Ok(site)
 }
 
@@ -283,12 +287,21 @@ fn rewrite_site(site: &Path, origins: &HashSet<String>) -> Result<(), String> {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
-        let rewritten = rewrite_cloudfront_src(&rewrite_origins(&raw, origins));
+        let rewritten =
+            strip_insecure_upgrade(&rewrite_cloudfront_src(&rewrite_origins(&raw, origins)));
         if rewritten != raw {
             fs::write(&path, rewritten).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
+}
+
+/// `upgrade-insecure-requests` renvoie CSS et JS vers https://127.0.0.1.
+/// Le serveur local est en HTTP : la poignée TLS ne finit pas, WKWebView
+/// bloque sur la feuille de style et la page reste blanche.
+fn strip_insecure_upgrade(html: &str) -> String {
+    html.replace("upgrade-insecure-requests;", "")
+        .replace("upgrade-insecure-requests", "")
 }
 
 fn rewrite_origins(html: &str, origins: &HashSet<String>) -> String {
@@ -348,33 +361,188 @@ fn collect_rewritable(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result
     Ok(())
 }
 
+struct PageHint {
+    url: String,
+    title: String,
+}
+
+/// Lit `pages/pages.jsonl` (WACZ). La première ligne est un en-tête sans URL.
+/// Seules les pages HTML en 2xx sont gardées, dans l’ordre du fichier.
+fn read_page_urls(unpacked: &Path) -> Vec<PageHint> {
+    let Some(path) = find_pages_jsonl(unpacked) else {
+        return Vec::new();
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| page_hint(line.trim()))
+        .collect()
+}
+
+fn find_pages_jsonl(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("pages").join("pages.jsonl");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let nested = ent.path().join("pages").join("pages.jsonl");
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn page_hint(line: &str) -> Option<PageHint> {
+    if line.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let url = v.get("url").and_then(|u| u.as_str()).unwrap_or("").trim();
+    if url.is_empty() {
+        return None;
+    }
+    if let Some(mime) = v.get("mime").and_then(|m| m.as_str()) {
+        if !mime.is_empty() && !is_html_type(mime) {
+            return None;
+        }
+    }
+    if let Some(status) = v.get("status") {
+        let n = status
+            .as_u64()
+            .or_else(|| status.as_str().and_then(|s| s.parse().ok()));
+        if let Some(n) = n {
+            if !(200..300).contains(&n) {
+                return None;
+            }
+        }
+    }
+    let title = v
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(PageHint {
+        url: url.to_string(),
+        title,
+    })
+}
+
 fn ensure_index(site: &Path) -> Result<(), String> {
+    ensure_index_with(site, &[])
+}
+
+/// Choisit la page d’entrée. Un `index.html` déjà extrait gagne. Sinon les
+/// pages HTML de `pages.jsonl` présentes sur disque : une seule redirige,
+/// plusieurs donnent une liste. Sans cette description, même règle sur les
+/// `.html` trouvés dans l’arbre.
+fn ensure_index_with(site: &Path, pages: &[PageHint]) -> Result<(), String> {
     for name in ["OUVRIR.html", "ouvrir.html", "index.html", "index.htm"] {
         if site.join(name).is_file() {
             return Ok(());
         }
     }
-    let mut pages: Vec<String> = fs::read_dir(site)
-        .map_err(|e| e.to_string())?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_file())
-        .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
-        .filter(|n| n.to_ascii_lowercase().ends_with(".html"))
-        .collect();
-    pages.sort_by(|a, b| nat_cmp(a, b));
-    if pages.is_empty() {
+
+    let mut chosen = Vec::new();
+    let mut seen = HashSet::new();
+    for page in pages {
+        let Ok(rel) = url_to_rel_with(&page.url, true) else {
+            continue;
+        };
+        if !seen.insert(rel.clone()) || !site.join(&rel).is_file() {
+            continue;
+        }
+        let title = if page.title.is_empty() {
+            rel.clone()
+        } else {
+            page.title.clone()
+        };
+        chosen.push((rel, title));
+    }
+    if chosen.len() == 1 {
+        return write_redirect(site, &chosen[0].0, &chosen[0].1);
+    }
+    if chosen.len() > 1 {
+        return write_listing(site, &chosen);
+    }
+
+    let mut found = collect_html(site)?;
+    found.sort_by(|a, b| nat_cmp(a, b));
+    if found.is_empty() {
         return Err("Aucune page HTML extraite du WARC.".into());
     }
+    if found.len() == 1 {
+        let rel = found.pop().unwrap_or_default();
+        return write_redirect(site, &rel, &rel);
+    }
+    let items: Vec<(String, String)> = found.into_iter().map(|p| (p.clone(), p)).collect();
+    write_listing(site, &items)
+}
+
+fn collect_html(site: &Path) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    collect_html_in(site, site, &mut out)?;
+    Ok(out)
+}
+
+fn collect_html_in(site: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
+    for ent in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let ent = ent.map_err(|e| e.to_string())?;
+        let path = ent.path();
+        if path.is_dir() {
+            collect_html_in(site, &path, out)?;
+            continue;
+        }
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        let low = name.to_ascii_lowercase();
+        if !low.ends_with(".html") && !low.ends_with(".htm") {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(site) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+fn write_redirect(site: &Path, rel: &str, title: &str) -> Result<(), String> {
+    let href = html_escape(rel);
+    let title = html_escape(title);
+    let js = serde_json::to_string(rel).unwrap_or_else(|_| "\"\"".into());
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\
+         <meta http-equiv=\"refresh\" content=\"0;url={href}\">\
+         <script>location.replace({js})</script>\
+         <p><a href=\"{href}\">{title}</a></p>\n"
+    );
+    fs::write(site.join("index.html"), body).map_err(|e| e.to_string())
+}
+
+fn write_listing(site: &Path, pages: &[(String, String)]) -> Result<(), String> {
     let mut body = String::from(
         "<!doctype html><meta charset=utf-8><title>Archive</title>\
          <style>body{font:16px/1.4 system-ui;max-width:40rem;margin:2rem auto;padding:0 1rem}\
          a{display:block;padding:.35rem 0}</style><h1>Archive</h1>\n",
     );
-    for p in &pages {
-        body.push_str(&format!("<a href=\"{p}\">{p}</a>\n"));
+    for (rel, title) in pages {
+        body.push_str(&format!(
+            "<a href=\"{}\">{}</a>\n",
+            html_escape(rel),
+            html_escape(title)
+        ));
     }
-    fs::write(site.join("index.html"), body).map_err(|e| e.to_string())?;
-    Ok(())
+    fs::write(site.join("index.html"), body).map_err(|e| e.to_string())
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn nat_cmp(a: &str, b: &str) -> std::cmp::Ordering {
@@ -709,5 +877,145 @@ mod tests {
                 .is_file(),
             "expected crawled CSS"
         );
+    }
+
+    #[test]
+    fn drops_upgrade_insecure_requests() {
+        let html = "<meta http-equiv=\"content-security-policy\" content=\"default-src 'self';upgrade-insecure-requests; style-src 'self'\">";
+        let out = strip_insecure_upgrade(html);
+        assert!(!out.contains("upgrade-insecure"));
+        assert!(out.contains("default-src 'self'"));
+        assert!(out.contains("style-src 'self'"));
+    }
+
+    #[test]
+    fn reads_html_seeds_from_pages_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages = dir.path().join("pages");
+        std::fs::create_dir(&pages).unwrap();
+        std::fs::write(
+            pages.join("pages.jsonl"),
+            concat!(
+                "{\"format\":\"json-pages-1.0\",\"id\":\"pages\",\"title\":\"Seed Pages\"}\n",
+                "{\"url\":\"https://ex.com/docs/socle/\",\"title\":\"Socle\",\"mime\":\"text/html\",\"status\":200,\"seed\":true}\n",
+                "{\"url\":\"https://ex.com/a.png\",\"mime\":\"image/png\",\"status\":200}\n",
+                "{\"url\":\"https://ex.com/missing/\",\"title\":\"Absent\",\"mime\":\"text/html\",\"status\":404}\n",
+            ),
+        )
+        .unwrap();
+        let got = read_page_urls(dir.path());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].url, "https://ex.com/docs/socle/");
+        assert_eq!(got[0].title, "Socle");
+    }
+
+    #[test]
+    fn seed_page_becomes_index_when_html_is_nested() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        let page = site.join("docs/securiser/socle/index.html");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, b"<html>socle</html>").unwrap();
+        let other = site.join("docs/other/index.html");
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::write(&other, b"<html>other</html>").unwrap();
+
+        let seeds = vec![PageHint {
+            url: "https://www.stephane-robert.info/docs/securiser/socle/".into(),
+            title: "Socle DevSecOps".into(),
+        }];
+        ensure_index_with(&site, &seeds).unwrap();
+        let index = std::fs::read_to_string(site.join("index.html")).unwrap();
+        assert!(index.contains("docs/securiser/socle/index.html"), "{index}");
+        assert!(index.contains("location.replace"), "{index}");
+        assert_eq!(std::fs::read(&page).unwrap(), b"<html>socle</html>");
+    }
+
+    #[test]
+    fn existing_index_wins_over_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::write(site.join("index.html"), b"<html>home</html>").unwrap();
+        let page = site.join("docs/socle/index.html");
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(&page, b"<html>socle</html>").unwrap();
+        ensure_index_with(
+            &site,
+            &[PageHint {
+                url: "https://ex.com/docs/socle/".into(),
+                title: "Socle".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(site.join("index.html")).unwrap(),
+            b"<html>home</html>"
+        );
+    }
+
+    #[test]
+    fn materialize_socle_keeps_article_text() {
+        let p = PathBuf::from("/Users/baptisteboussemart/wacz/socle.wacz");
+        if !p.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let site = materialize(&p, dir.path()).unwrap();
+        let page = std::fs::read_to_string(site.join("docs/securiser/socle/index.html")).unwrap();
+        assert!(
+            page.contains("référentiel") || page.contains("referentiel") || page.contains("SOCLE"),
+            "article text missing, len {}",
+            page.len()
+        );
+        let index = std::fs::read_to_string(site.join("index.html")).unwrap();
+        assert!(index.contains("docs/securiser/socle/index.html"), "{index}");
+        assert!(
+            !page.contains("upgrade-insecure-requests"),
+            "la page renverrait CSS et JS vers https"
+        );
+    }
+
+    #[test]
+    fn wacz_seed_opens_nested_html() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let html = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html>socle</html>";
+        let warc = format!(
+            "WARC/1.0\r\nWARC-Type: response\r\nWARC-Target-URI: https://ex.com/docs/securiser/socle/\r\nContent-Length: {}\r\n\r\n",
+            html.len()
+        )
+        .into_bytes()
+        .into_iter()
+        .chain(html.iter().copied())
+        .chain(b"\r\n\r\n".iter().copied())
+        .collect::<Vec<u8>>();
+
+        let dir = tempfile::tempdir().unwrap();
+        let wacz_path = dir.path().join("socle.wacz");
+        let file = File::create(&wacz_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+        writer.start_file("archive/sample.warc", opts).unwrap();
+        writer.write_all(&warc).unwrap();
+        writer.start_file("pages/pages.jsonl", opts).unwrap();
+        writer
+            .write_all(
+                b"{\"format\":\"json-pages-1.0\"}\n\
+                  {\"url\":\"https://ex.com/docs/securiser/socle/\",\"title\":\"Socle\",\"mime\":\"text/html\",\"status\":200}\n",
+            )
+            .unwrap();
+        writer.finish().unwrap();
+
+        let out = dir.path().join("out");
+        let site = materialize(&wacz_path, &out).unwrap();
+        assert_eq!(
+            std::fs::read(site.join("docs/securiser/socle/index.html")).unwrap(),
+            b"<html>socle</html>"
+        );
+        let index = std::fs::read_to_string(site.join("index.html")).unwrap();
+        assert!(index.contains("docs/securiser/socle/index.html"), "{index}");
+        assert!(index.contains("Socle"), "{index}");
     }
 }

@@ -218,7 +218,7 @@ impl ZipPack {
             headers.push(header);
         }
         let response = Response::new(StatusCode(200), headers, &mut file, len, None);
-        let _ = req.respond(response);
+        let _ = req.respond(crate::pack::sized(response));
     }
 
     fn resolve_rel(&self, rel: &str) -> Option<String> {
@@ -340,7 +340,9 @@ impl Store for ZipPack {
 }
 
 fn respond_status(req: Request, status: u16, body: &str) {
-    let _ = req.respond(Response::from_string(body).with_status_code(StatusCode(status)));
+    let _ = req.respond(crate::pack::sized(
+        Response::from_string(body).with_status_code(StatusCode(status)),
+    ));
 }
 
 fn sanitize(url_path: &str) -> Result<String, ()> {
